@@ -125,15 +125,15 @@ Voir `desktop.html`. Colonne de contenu **960 px max**, le rail existant est
 | Kanji au total | **2 211** (N5 79 · N4 166 · N3 367 · N2 367 · N1 1 232) |
 | Gratuit | **N5 uniquement, 79 kanji** — jamais N4 |
 | Payant | **8,99 €, achat unique**, 2 132 kanji débloqués |
-| Publication | 17 septembre 2026 (prévu) |
+| Publication | octobre/novembre 2026 (prévu) |
 | Plateforme | Android 8.0+, React Native, pas d'iOS annoncé |
 
 ## Interdits de rédaction
 
 - Jamais « gratuit à vie », jamais « définitivement » — l'offre peut changer.
 - Jamais promettre le **hors-ligne** : le quiz kanji interroge l'API.
-- Le bouton Google Play **n'a pas d'URL avant la publication**. Avant le
-  17 septembre il doit soit disparaître, soit annoncer explicitement « bientôt ».
+- Le bouton Google Play **n'a pas d'URL avant la publication**. Avant la
+  publication (octobre/novembre) il doit soit disparaître, soit annoncer explicitement « bientôt ».
   Un bouton mort sur une page vitrine coûte plus qu'un bouton absent.
 - Les **3 captures d'écran actuelles du portfolio sont périmées** (titre en deux
   mots, niveaux « Facile/Moyen/Difficile », « Francais » sans cédille). Elles sont
