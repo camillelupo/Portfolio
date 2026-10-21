@@ -1,16 +1,60 @@
-# Portfolio camille-lupo.fr : build Vite puis rsync de dist/ vers le VPS, à
+# Portfolio camille-lupo.fr : build Vite puis envoi de dist/ vers le VPS, à
 # chaque push sur master.
 #
 # Côté serveur, rien n'est construit : Caddy (lancé par le docker-compose du
 # dépôt AppKanjiQuizz, dossier api/) sert /opt/portfolio/dist en lecture
-# seule comme repli de camille-lupo.fr. Le dossier est HORS /opt/apikanji,
-# que le déploiement de l'API rsync avec --delete.
+# seule comme repli de camille-lupo.fr.
 #
-# Secrets attendus dans ce dépôt :
-#   VPS_SSH_KEY      clé privée ed25519 dédiée à la CI (moitié publique dans
-#                    /root/.ssh/authorized_keys sur le VPS)
-#   VPS_HOST         adresse IP du VPS
-#   VPS_KNOWN_HOSTS  sortie de `ssh-keyscan <host>`, épinglée (pas de TOFU)
+# Ce qui a changé (issue #91 d'AppKanjiQuizz) et pourquoi :
+#   - Avant : une clé root du VPS dans les secrets de ce dépôt, et `npm ci`
+#     (donc les scripts d'installation de toutes les dépendances)
+#     s'exécutait dans le même job que cette clé. Une dépendance compromise
+#     pouvait lire la clé et obtenir un shell root sur le VPS.
+#   - Maintenant : deux jobs.
+#       * `build` n'a AUCUN secret : checkout sans jeton persistant, npm ci,
+#         build, puis dépôt de dist/ comme artefact de ce run (conservé
+#         1 jour).
+#       * `deploy` ne fait ni checkout, ni npm, ni cache : il récupère
+#         l'artefact par son nom exact dans ce même run (empreinte SHA-256
+#         vérifiée par download-artifact), puis l'envoie par
+#         `tar -C dist -cf - . | ssh deploy@$VPS_HOST portfolio`.
+#   - La clé n'est plus root : elle est restreinte côté serveur
+#     (authorized_keys, commande forcée) à la seule action « portfolio ».
+#   - Toutes les actions sont épinglées sur un SHA de commit.
+#
+# Secrets attendus (secrets de DÉPÔT : ce dépôt est privé sur le plan Free,
+# les environnements GitHub n'y sont pas disponibles) :
+#   VPS_PORTFOLIO_DEPLOY_KEY  clé privée ed25519 dédiée au déploiement du
+#                             portfolio. L'ancien secret VPS_SSH_KEY (clé
+#                             root) doit être supprimé.
+#   VPS_HOST                  adresse IP du VPS
+#   VPS_KNOWN_HOSTS           sortie de `ssh-keyscan <host>`, épinglée (pas
+#                             de TOFU)
+#
+# Limite assumée : un secret de dépôt est lisible par un workflow de
+# N'IMPORTE QUELLE branche de ce dépôt (le `if:` sur master ne protège que CE
+# fichier ; une autre branche peut modifier le workflow et lire la clé). Sans
+# environnement, la seule protection est que personne d'autre que Camille ne
+# puisse pousser ici. Ne pas ajouter de collaborateur en écriture sans
+# repenser ce point.
+#
+# La vraie validation est faite par le SERVEUR, pas par ce workflow : il
+# refuse une archive compressée, les fichiers cachés, les liens et toute
+# extension hors html|css|js|png|webp|woff|woff2|ico|txt|xml. Les contrôles
+# ci-dessous ne sont que des garde-fous pour échouer tôt.
+#
+# Ce que permet une clé volée : remplacer le contenu du portfolio (dans les
+# limites ci-dessus) et rien d'autre — pas de shell, pas d'autre dossier, pas
+# le site KanjiQuizz ni l'API.
+#
+# Si l'option runner auto-hébergé était retenue à la place :
+#   - `runs-on: ubuntu-latest` deviendrait `runs-on: [self-hosted, ...]` pour
+#     le job `deploy` ;
+#   - la ligne authorized_keys pourrait alors porter `from="<IP du runner>"`,
+#     ce qui est impossible avec ubuntu-latest (IP GitHub non fixes).
+#   - Ce dépôt étant privé, le risque des forks ne s'applique pas comme pour
+#     WebKanjiQuizz (public, où c'est déconseillé), mais le runner devient
+#     une machine à maintenir et dont l'état persiste d'un job à l'autre.
 
 name: Deploy site
 
@@ -19,41 +63,122 @@ on:
     branches: [master]
   workflow_dispatch:
 
+# Rien de plus que la lecture du dépôt pour le GITHUB_TOKEN, dans tous les
+# jobs.
+permissions:
+  contents: read
+
 concurrency:
   group: deploy-portfolio-site
   cancel-in-progress: false
 
 jobs:
-  deploy:
+  build:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    # Ce job ne doit JAMAIS référencer de secret : c'est lui qui exécute le
+    # code des dépendances npm.
+    outputs:
+      artifact-digest: ${{ steps.upload.outputs.artifact-digest }}
     steps:
-      - uses: actions/checkout@v7
-
-      - uses: actions/setup-node@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          node-version: 20
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
           cache: npm
 
+      # Option à essayer : `npm ci --ignore-scripts` empêcherait les scripts
+      # postinstall des dépendances de s'exécuter. NON activée ici parce que
+      # pas testée : certaines dépendances de Vite (esbuild notamment) peuvent
+      # en avoir besoin. À valider d'abord sur une branche avec un build réel.
       - name: Install
         run: npm ci
 
       - name: Build
         run: npm run build
 
-      - name: Set up SSH
-        run: |
-          mkdir -p ~/.ssh
-          printf '%s\n' "${{ secrets.VPS_SSH_KEY }}" > ~/.ssh/id_ed25519
-          chmod 600 ~/.ssh/id_ed25519
-          printf '%s\n' "${{ secrets.VPS_KNOWN_HOSTS }}" > ~/.ssh/known_hosts
+      # Les fichiers cachés sont exclus par défaut (include-hidden-files:
+      # false), ce qui va dans le sens du serveur qui les refuse.
+      - name: Upload dist/
+        id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: portfolio-dist
+          path: dist/
+          if-no-files-found: error
+          retention-days: 1
 
-      # --delete : un asset renommé par Vite (hash dans le nom) ne doit pas
-      # s'accumuler. Caddy lit le disque à chaque requête, aucun rechargement
-      # n'est nécessaire.
-      - name: Rsync dist/ to /opt/portfolio/dist
+  deploy:
+    needs: build
+    if: github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # contents: read suffit : download-artifact, pour un artefact du MÊME run,
+    # passe par le jeton interne du runner et non par le GITHUB_TOKEN
+    # (`actions: read` n'est requis que pour lire un autre run ou un autre
+    # dépôt). On garde contents: read plutôt que `{}` par prudence, c'est le
+    # minimum déjà accordé au niveau du workflow.
+    permissions:
+      contents: read
+    steps:
+      # Pas de checkout, pas de setup-node, pas de npm : ce job n'exécute
+      # aucun code venant du dépôt ou de ses dépendances.
+      - name: Download dist/
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: portfolio-dist
+          path: dist
+          digest-mismatch: error
+
+      - name: Show artifact digest
+        env:
+          ARTIFACT_DIGEST: ${{ needs.build.outputs.artifact-digest }}
         run: |
-          ssh "root@${{ secrets.VPS_HOST }}" 'mkdir -p /opt/portfolio/dist'
-          rsync -az --delete ./dist/ "root@${{ secrets.VPS_HOST }}:/opt/portfolio/dist/"
+          echo "artifact sha256: $ARTIFACT_DIGEST"
+
+      # Garde-fou côté client, le serveur reste l'autorité.
+      - name: Sanity check dist/
+        run: |
+          set -euo pipefail
+          test -f dist/index.html || { echo "missing dist/index.html"; exit 1; }
+          links=$(find dist -type l)
+          if [ -n "$links" ]; then
+            echo "symlinks found in dist/:"; echo "$links"; exit 1
+          fi
+
+      # Les secrets passent par env:, jamais par ${{ }} dans le script.
+      - name: Set up SSH
+        env:
+          DEPLOY_KEY: ${{ secrets.VPS_PORTFOLIO_DEPLOY_KEY }}
+          KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          umask 077
+          printf '%s\n' "$DEPLOY_KEY" > "$RUNNER_TEMP/deploy_key"
+          printf '%s\n' "$KNOWN_HOSTS" > "$RUNNER_TEMP/known_hosts"
+
+      # Archive tar non compressée (le serveur refuse la compression). La
+      # commande distante est forcée côté serveur ; « portfolio » sélectionne
+      # l'action autorisée pour cette clé.
+      - name: Send dist/ to the VPS
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+        run: |
+          set -euo pipefail
+          key="$RUNNER_TEMP/deploy_key"
+          tar -C dist -cf - . | ssh -i "$key" \
+            -o IdentitiesOnly=yes \
+            -o BatchMode=yes \
+            -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$RUNNER_TEMP/known_hosts" \
+            deploy@"$VPS_HOST" portfolio
+
+      - name: Remove SSH material
+        if: always()
+        run: rm -f "$RUNNER_TEMP/deploy_key" "$RUNNER_TEMP/known_hosts"
 
       - name: Health check
         run: |
